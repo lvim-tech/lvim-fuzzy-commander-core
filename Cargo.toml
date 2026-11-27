@@ -1,0 +1,19 @@
+[package]
+name = "lvim-fuzzy-commander-core"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "The core of the lvim commander: directory listing, file operations and the trash, shared by the terminal program and the Neovim plugin"
+rust-version = "1.85"
+
+[lib]
+name = "lvim_fuzzy_commander_core"
+path = "src/lib.rs"
+
+[dependencies]
+lvim-fuzzy-core = { path = "../lvim-fuzzy-core" }
+# the directory listing types (entries, sort) and the plugin host's remote entry shared with the front ends
+lvim-fuzzy-ui = { path = "../lvim-fuzzy-ui" }
+lvim-fuzzy-plugin = { path = "../lvim-fuzzy-plugin" }
+serde_json = "1"
+libc = "0.2"
