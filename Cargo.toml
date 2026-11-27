@@ -11,9 +11,9 @@ name = "lvim_fuzzy_commander_core"
 path = "src/lib.rs"
 
 [dependencies]
-lvim-fuzzy-core = { path = "../lvim-fuzzy-core" }
+lvim-fuzzy-core = { git = "https://github.com/lvim-tech/lvim-fuzzy-core.git" }
 # the directory listing types (entries, sort) and the plugin host's remote entry shared with the front ends
-lvim-fuzzy-ui = { path = "../lvim-fuzzy-ui" }
-lvim-fuzzy-plugin = { path = "../lvim-fuzzy-plugin" }
+lvim-fuzzy-ui = { git = "https://github.com/lvim-tech/lvim-fuzzy-ui.git" }
+lvim-fuzzy-plugin = { git = "https://github.com/lvim-tech/lvim-fuzzy-plugin.git" }
 serde_json = "1"
 libc = "0.2"
