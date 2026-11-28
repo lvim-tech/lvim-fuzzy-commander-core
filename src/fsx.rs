@@ -158,19 +158,12 @@ pub fn chown(path: &Path, spec: &str) -> Result<(), String> {
     let p = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| "bad path".to_string())?;
     // SAFETY: lchown with a valid C string; -1 (u32::MAX) leaves that id unchanged.
     let r = unsafe { libc::lchown(p.as_ptr(), uid, gid) };
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().to_string())
-    }
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
 }
 
 /// The ISO 8601 local timestamp the freedesktop trash writes (`2026-11-21T10:42:07`).
 pub fn iso_now() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (y, mo, d, h, mi, s) = local_time(now);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
 }
@@ -267,9 +260,7 @@ pub fn user_name(uid: u32) -> String {
                 let mut pw: libc::passwd = std::mem::zeroed();
                 let mut buf = vec![0 as libc::c_char; 1024];
                 let mut res: *mut libc::passwd = std::ptr::null_mut();
-                if libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut res) == 0
-                    && !res.is_null()
-                {
+                if libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut res) == 0 && !res.is_null() {
                     std::ffi::CStr::from_ptr(pw.pw_name).to_string_lossy().into_owned()
                 } else {
                     uid.to_string()
@@ -291,9 +282,7 @@ pub fn group_name(gid: u32) -> String {
                 let mut gr: libc::group = std::mem::zeroed();
                 let mut buf = vec![0 as libc::c_char; 4096];
                 let mut res: *mut libc::group = std::ptr::null_mut();
-                if libc::getgrgid_r(gid, &mut gr, buf.as_mut_ptr(), buf.len(), &mut res) == 0
-                    && !res.is_null()
-                {
+                if libc::getgrgid_r(gid, &mut gr, buf.as_mut_ptr(), buf.len(), &mut res) == 0 && !res.is_null() {
                     std::ffi::CStr::from_ptr(gr.gr_name).to_string_lossy().into_owned()
                 } else {
                     gid.to_string()
@@ -305,9 +294,7 @@ pub fn group_name(gid: u32) -> String {
 
 /// The user's home directory.
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// `path` with the home directory shown as `~`.
@@ -338,7 +325,6 @@ pub fn mount_point(path: &Path) -> PathBuf {
     }
     top
 }
-
 
 /// How many entries each directory holds, kept until its modification time changes (listing a directory should not read every
 /// directory in it again).
@@ -379,10 +365,7 @@ mod tests {
         assert_eq!(human_size(512), "512");
         assert_eq!(human_size(1536), "1.5K");
         assert_eq!(human_size(30 * 1024 * 1024), "30M");
-        let e = Entry {
-            mode: 0o100755,
-            ..Entry::parent()
-        };
+        let e = Entry { mode: 0o100755, ..Entry::parent() };
         let f = Entry { kind: Kind::File, ..e };
         assert_eq!(mode_string(&f), "-rwxr-xr-x");
     }

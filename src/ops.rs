@@ -3,9 +3,9 @@
 //! thread: it reports its progress, can be cancelled, and asks the UI what to do when a target exists.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::Arc;
 
 /// What to do with a target that exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,16 +57,9 @@ pub enum Report {
     /// Bytes done / total, and the file being worked on.
     Progress { done: u64, total: u64, file: String },
     /// A top-level target exists: the UI answers through `answer` (and may set "for all").
-    Ask {
-        target: PathBuf,
-        answer: Sender<(Conflict, bool)>,
-    },
+    Ask { target: PathBuf, answer: Sender<(Conflict, bool)> },
     /// Finished: how many items were done, the errors met, and how to undo it.
-    Done {
-        count: usize,
-        errors: Vec<String>,
-        undo: Vec<Undo>,
-    },
+    Done { count: usize, errors: Vec<String>, undo: Vec<Undo> },
 }
 
 pub struct Job {
@@ -80,22 +73,13 @@ pub fn tree_size(p: &Path) -> u64 {
     let Ok(m) = std::fs::symlink_metadata(p) else {
         return 0;
     };
-    if m.is_dir() {
-        std::fs::read_dir(p)
-            .map(|rd| rd.flatten().map(|e| tree_size(&e.path())).sum())
-            .unwrap_or(0)
-    } else {
-        m.len()
-    }
+    if m.is_dir() { std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| tree_size(&e.path())).sum()).unwrap_or(0) } else { m.len() }
 }
 
 /// A free name next to `p`: `name (2).ext`, `name (3).ext`, ...
 pub fn free_name(p: &Path) -> PathBuf {
     let parent = p.parent().unwrap_or(Path::new("."));
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
         _ => (name.clone(), String::new()),
@@ -142,10 +126,7 @@ fn copy_tree_opts(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64) -> bool,
         if let (Ok(s), Ok(d)) = (std::fs::canonicalize(src), std::path::absolute(dst))
             && d.starts_with(&s)
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("cannot copy {} into itself", src.display()),
-            ));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("cannot copy {} into itself", src.display())));
         }
         std::fs::create_dir_all(dst)?;
         let mut skipped: Option<std::io::Error> = None;
@@ -171,10 +152,7 @@ fn copy_tree_opts(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64) -> bool,
     } else if ft.is_file() {
         copy_file(src, dst, &m, progress, sync)?;
     } else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("{}: not a regular file (skipped)", src.display()),
-        ));
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("{}: not a regular file (skipped)", src.display())));
     }
     Ok(())
 }
@@ -259,23 +237,14 @@ fn copy_data(from: &mut std::fs::File, to: &mut std::fs::File, len: u64, progres
     }
 }
 
-fn copy_file(
-    src: &Path,
-    dst: &Path,
-    m: &std::fs::Metadata,
-    progress: &mut dyn FnMut(u64) -> bool,
-    sync: bool,
-) -> std::io::Result<()> {
+fn copy_file(src: &Path, dst: &Path, m: &std::fs::Metadata, progress: &mut dyn FnMut(u64) -> bool, sync: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut from = std::fs::File::open(src)?;
     // a partial copy is written next to the target and renamed over it at the end: a cancelled or
     // failed copy never leaves a truncated file under the real name. It is private (0600) while it is written:
     // the source's own mode is put on it only when it is whole.
-    let tmp = dst.with_file_name(format!(
-        ".{}.lvc-part",
-        dst.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
-    ));
+    let tmp = dst.with_file_name(format!(".{}.lvc-part", dst.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
     let open = |p: &Path| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p);
     let mut to = match open(&tmp) {
         Ok(f) => f,
@@ -314,10 +283,7 @@ fn copy_file(
     }
     if dst.symlink_metadata().is_ok_and(|d| d.is_dir()) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("{} is a directory", dst.display()),
-        ));
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is a directory", dst.display())));
     }
     if let Err(e) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
@@ -329,11 +295,7 @@ fn copy_file(
 /// Remove `p` for good (a tree recursively; a symlink itself, never what it points to).
 pub fn remove_tree(p: &Path) -> std::io::Result<()> {
     let m = std::fs::symlink_metadata(p)?;
-    if m.is_dir() {
-        std::fs::remove_dir_all(p)
-    } else {
-        std::fs::remove_file(p)
-    }
+    if m.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }
 }
 
 /// Move `src` to `dst`: a rename on the same file system, else copy + remove.
@@ -402,15 +364,8 @@ fn run(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, mask: Option
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let file = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let _ = tx.send(Report::Progress {
-            done,
-            total,
-            file: file.clone(),
-        });
+        let file = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let _ = tx.send(Report::Progress { done, total, file: file.clone() });
         let result = match kind {
             JobKind::Trash => crate::trash::trash(src).map(|it| undo.push(Undo::Trashed(it))),
             JobKind::Delete => remove_tree(src),
@@ -425,9 +380,7 @@ fn run(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, mask: Option
                 } else {
                     dest.clone()
                 };
-                if std::fs::canonicalize(src).ok() == std::fs::canonicalize(&target).ok()
-                    && target.symlink_metadata().is_ok()
-                {
+                if std::fs::canonicalize(src).ok() == std::fs::canonicalize(&target).ok() && target.symlink_metadata().is_ok() {
                     if kind == JobKind::Copy {
                         target = free_name(&target); // a copy onto itself: a copy next to it
                     } else {
@@ -439,10 +392,7 @@ fn run(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, mask: Option
                         Some(p) => p,
                         None => {
                             let (atx, arx) = channel();
-                            let _ = tx.send(Report::Ask {
-                                target: target.clone(),
-                                answer: atx,
-                            });
+                            let _ = tx.send(Report::Ask { target: target.clone(), answer: atx });
                             let (c, all) = arx.recv().unwrap_or((Conflict::Cancel, false));
                             if all {
                                 policy = Some(c);
@@ -460,10 +410,11 @@ fn run(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, mask: Option
                         Conflict::Overwrite => {
                             // a file over a directory (or the reverse) cannot be merged: replace it
                             if target.is_dir() != src.is_dir()
-                                && let Err(e) = remove_tree(&target) {
-                                    errors.push(format!("{}: {e}", target.display()));
-                                    continue;
-                                }
+                                && let Err(e) = remove_tree(&target)
+                            {
+                                errors.push(format!("{}: {e}", target.display()));
+                                continue;
+                            }
                         }
                     }
                 }
@@ -473,28 +424,13 @@ fn run(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, mask: Option
                 let mut acc = done;
                 let mut progress = |n: u64| {
                     acc += n;
-                    let _ = tx2.send(Report::Progress {
-                        done: acc,
-                        total,
-                        file: f2.clone(),
-                    });
+                    let _ = tx2.send(Report::Progress { done: acc, total, file: f2.clone() });
                     !cancel2.load(Ordering::Relaxed)
                 };
-                let r = if kind == JobKind::Copy {
-                    copy_tree(src, &target, &mut progress)
-                } else {
-                    move_path(src, &target, &mut progress)
-                };
+                let r = if kind == JobKind::Copy { copy_tree(src, &target, &mut progress) } else { move_path(src, &target, &mut progress) };
                 done = acc;
                 if r.is_ok() {
-                    undo.push(if kind == JobKind::Copy {
-                        Undo::Created(target.clone())
-                    } else {
-                        Undo::Moved {
-                            from: src.clone(),
-                            to: target.clone(),
-                        }
-                    });
+                    undo.push(if kind == JobKind::Copy { Undo::Created(target.clone()) } else { Undo::Moved { from: src.clone(), to: target.clone() } });
                 }
                 r
             }
@@ -538,23 +474,13 @@ pub fn start_command(kind: JobKind, mut cmd: std::process::Command, label: Strin
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(Report::Progress {
-            done: 0,
-            total: 1,
-            file: label.clone(),
-        });
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
+        let _ = tx.send(Report::Progress { done: 0, total: 1, file: label.clone() });
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
         let child = cmd.spawn();
         let mut child = match child {
             Ok(ch) => ch,
             Err(e) => {
-                let _ = tx.send(Report::Done {
-                    count: 0,
-                    errors: vec![format!("{label}: {e}")],
-                    undo: Vec::new(),
-                });
+                let _ = tx.send(Report::Done { count: 0, errors: vec![format!("{label}: {e}")], undo: Vec::new() });
                 return;
             }
         };
@@ -601,7 +527,13 @@ pub fn start_remote(kind: JobKind, line: String, env: Vec<(String, String)>, lab
         let _ = tx.send(Report::Progress { done: 0, total: 0, file: label.clone() });
         let mut cmd = std::process::Command::new("sh");
         // the settings (and passwords) are in the environment, not in the line that `ps` shows
-        cmd.arg("-c").arg(&line).envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).process_group(0);
+        cmd.arg("-c")
+            .arg(&line)
+            .envs(env)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0);
         let mut child = match cmd.spawn() {
             Ok(ch) => ch,
             Err(e) => {
@@ -662,7 +594,10 @@ pub fn start_remote(kind: JobKind, line: String, env: Vec<(String, String)>, lab
         }
         let ok = status.is_some_and(|s| s.success()) && errors.is_empty();
         // what the commands themselves said (a failed `mv`, a crash), when the plugin gave no error of its own
-        if !ok && errors.is_empty() && let Some(h) = stderr {
+        if !ok
+            && errors.is_empty()
+            && let Some(h) = stderr
+        {
             let err = h.join().unwrap_or_default();
             errors.extend(err.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).take(6));
         }

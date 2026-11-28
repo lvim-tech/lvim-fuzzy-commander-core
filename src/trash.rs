@@ -42,11 +42,7 @@ fn uid() -> u32 {
 
 /// The home trash directory.
 pub fn home_trash() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::fsx::home().join(".local/share"))
-        .join("Trash")
+    std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| crate::fsx::home().join(".local/share")).join("Trash")
 }
 
 /// The trash a file at `path` goes to, and the directory its original path is recorded relative to
@@ -130,10 +126,7 @@ pub fn trash(path: &Path) -> std::io::Result<Item> {
             (t, None)
         }
     };
-    let base = abs
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
+    let base = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     let recorded = match &rel_to {
         Some(top) => abs.strip_prefix(top).unwrap_or(&abs).to_path_buf(),
         None => abs.clone(),
@@ -160,11 +153,7 @@ pub fn trash(path: &Path) -> std::io::Result<Item> {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&info) {
             Ok(mut f) => {
                 use std::io::Write;
-                write!(
-                    f,
-                    "[Trash Info]\nPath={}\nDeletionDate={deleted}\n",
-                    encode(&recorded.to_string_lossy())
-                )?;
+                write!(f, "[Trash Info]\nPath={}\nDeletionDate={deleted}\n", encode(&recorded.to_string_lossy()))?;
                 drop(f);
                 match std::fs::rename(&abs, &dest) {
                     Ok(()) => {}
@@ -184,12 +173,7 @@ pub fn trash(path: &Path) -> std::io::Result<Item> {
                         return Err(e);
                     }
                 }
-                return Ok(Item {
-                    trash,
-                    name,
-                    original: abs,
-                    deleted,
-                });
+                return Ok(Item { trash, name, original: abs, deleted });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
             Err(e) => return Err(e),
@@ -206,10 +190,7 @@ pub fn trash_dirs() -> Vec<(PathBuf, Option<PathBuf>)> {
             continue;
         };
         let mp = PathBuf::from(mp.replace("\\040", " "));
-        for t in [
-            mp.join(".Trash").join(uid().to_string()),
-            mp.join(format!(".Trash-{}", uid())),
-        ] {
+        for t in [mp.join(".Trash").join(uid().to_string()), mp.join(format!(".Trash-{}", uid()))] {
             if t.join("info").is_dir() && !out.iter().any(|(d, _)| d == &t) {
                 out.push((t, Some(mp.clone())));
             }
@@ -249,12 +230,7 @@ pub fn list() -> Vec<Item> {
             if dir.join("files").join(name).symlink_metadata().is_err() {
                 continue;
             }
-            out.push(Item {
-                trash: dir.clone(),
-                name: name.to_string(),
-                original,
-                deleted,
-            });
+            out.push(Item { trash: dir.clone(), name: name.to_string(), original, deleted });
         }
     }
     out.sort_by(|a, b| b.deleted.cmp(&a.deleted));
@@ -265,10 +241,7 @@ pub fn list() -> Vec<Item> {
 pub fn restore(item: &Item, to: Option<&Path>) -> std::io::Result<PathBuf> {
     let dest = to.map(Path::to_path_buf).unwrap_or_else(|| item.original.clone());
     if dest.symlink_metadata().is_ok() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("{} exists", dest.display()),
-        ));
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists", dest.display())));
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -319,10 +292,7 @@ mod tests {
         let i2 = trash(&base.join("data/b/x.txt")).unwrap();
         assert_ne!(i1.name, i2.name, "a second x.txt gets its own slot");
         assert!(!base.join("data/a/x.txt").exists());
-        let items: Vec<Item> = list()
-            .into_iter()
-            .filter(|i| i.original.starts_with(&base))
-            .collect();
+        let items: Vec<Item> = list().into_iter().filter(|i| i.original.starts_with(&base)).collect();
         assert_eq!(items.len(), 2);
         let back = restore(&i1, None).unwrap();
         assert_eq!(std::fs::read_to_string(back).unwrap(), "1");

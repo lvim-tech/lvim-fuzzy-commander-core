@@ -17,7 +17,10 @@ pub enum Place {
     Trash,
     /// A directory of a remote (the remote plugin: rclone, a mount, an engine of your own): its name and the path in it
     /// (`"/"`, or `""` for the top of an rclone remote).
-    Remote { remote: String, path: String },
+    Remote {
+        remote: String,
+        path: String,
+    },
 }
 
 /// The parent of a remote path, or None at the top.
@@ -330,13 +333,7 @@ impl Panel {
             // a remote entry has no path on this machine
             Place::Remote { .. } => PathBuf::new(),
             // in the trash the entry is named by its original path; its data is in the trash
-            Place::Trash => self
-                .entries
-                .iter()
-                .position(|x| std::ptr::eq(x, e))
-                .and_then(|i| self.trash_items.get(i))
-                .map(|it| it.path())
-                .unwrap_or_default(),
+            Place::Trash => self.entries.iter().position(|x| std::ptr::eq(x, e)).and_then(|i| self.trash_items.get(i)).map(|it| it.path()).unwrap_or_default(),
         }
     }
 
@@ -347,12 +344,7 @@ impl Panel {
     /// What an operation acts on: the marked entries, else the one under the cursor (never `..`).
     pub fn targets(&self) -> Vec<PathBuf> {
         if !self.marked.is_empty() {
-            return self
-                .entries
-                .iter()
-                .filter(|e| self.marked.contains(&e.name))
-                .map(|e| self.path_of(e))
-                .collect();
+            return self.entries.iter().filter(|e| self.marked.contains(&e.name)).map(|e| self.path_of(e)).collect();
         }
         match self.current() {
             Some(e) if !e.is_parent() => vec![self.path_of(e)],
@@ -594,10 +586,7 @@ impl Panel {
         let Some(parent) = d.parent().map(Path::to_path_buf) else {
             return;
         };
-        let left = d
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let left = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.last_in.insert(parent.clone(), left);
         self.go(Place::Dir(parent));
     }
@@ -636,11 +625,7 @@ impl Panel {
 
     /// The total size of the marked files (directories count as nothing until measured).
     pub fn marked_size(&self) -> u64 {
-        self.entries
-            .iter()
-            .filter(|e| self.marked.contains(&e.name) && !e.is_dir())
-            .map(|e| e.size)
-            .sum()
+        self.entries.iter().filter(|e| self.marked.contains(&e.name) && !e.is_dir()).map(|e| e.size).sum()
     }
 
     /// Keep the cursor in view for a list `h` rows tall.

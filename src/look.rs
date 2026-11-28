@@ -9,7 +9,8 @@ use crate::fsx::{Entry, Kind};
 use lvim_fuzzy_ui::listview;
 
 /// The entry kinds, in the order they are tried: (name, the text of the `type` column, its colour).
-pub const KINDS: [(&str, &str, &str); 5] = [("broken", "BRK", "red"), ("link", "LNK", "cyan"), ("dir", "DIR", "blue"), ("exec", "EXE", "green"), ("file", "FILE", "yellow")];
+pub const KINDS: [(&str, &str, &str); 5] =
+    [("broken", "BRK", "red"), ("link", "LNK", "cyan"), ("dir", "DIR", "blue"), ("exec", "EXE", "green"), ("file", "FILE", "yellow")];
 
 /// The kind of an entry: one of [`KINDS`] (its text and its colour).
 pub fn kind_of(e: &Entry) -> (&'static str, &'static str, &'static str) {
@@ -44,7 +45,8 @@ pub fn owner_colour(uid: u32) -> &'static str {
 
 /// The colour of each character of `drwxr-xr-x`: by the character, and for the first one (the type) by its own table.
 /// `(character, colour)`; the first character has [`PERM_TYPE`] besides.
-pub const PERMS: [(char, &str); 8] = [('r', "yellow"), ('w', "red"), ('x', "green"), ('s', "magenta"), ('S', "magenta"), ('t', "magenta"), ('T', "magenta"), ('-', DIM)];
+pub const PERMS: [(char, &str); 8] =
+    [('r', "yellow"), ('w', "red"), ('x', "green"), ('s', "magenta"), ('S', "magenta"), ('t', "magenta"), ('T', "magenta"), ('-', DIM)];
 /// The colour of the first character (the type): `d` a directory, `l` a link, anything else the fallback.
 pub const PERM_TYPE: [(char, &str); 2] = [('d', "blue"), ('l', "cyan")];
 /// The colour of any other first character (a socket, a pipe, a device).
@@ -56,9 +58,10 @@ pub fn perm_colour(i: usize, ch: char) -> Option<&'static str> {
         return Some(DIM);
     }
     if i == 0
-        && let Some((_, c)) = PERM_TYPE.iter().find(|(t, _)| *t == ch) {
-            return Some(c);
-        }
+        && let Some((_, c)) = PERM_TYPE.iter().find(|(t, _)| *t == ch)
+    {
+        return Some(c);
+    }
     if let Some((_, c)) = PERMS.iter().find(|(p, _)| *p == ch) {
         return Some(c);
     }
