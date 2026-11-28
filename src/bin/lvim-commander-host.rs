@@ -44,9 +44,14 @@ fn paths(v: &Value) -> Vec<PathBuf> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect()).unwrap_or_default()
 }
 
+fn dir_counts() -> &'static fsx::DirCounts {
+    static C: std::sync::OnceLock<fsx::DirCounts> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
 fn entry_json(e: &fsx::Entry, dir: &std::path::Path) -> Value {
-    // a directory carries how many entries it holds (the size column shows `(23)` for it)
-    let count = if e.is_dir() { std::fs::read_dir(dir.join(&e.name)).ok().map(|d| d.take(100_000).count()) } else { None };
+    // a directory carries how many entries it holds (the size column shows `(23)` for it), counted again only when it changed
+    let count = if e.is_dir() { fsx::dir_count(dir_counts(), &dir.join(&e.name), e.mtime) } else { None };
     json!({
         "count": count,
         "name": e.name,
@@ -162,6 +167,8 @@ fn forward(job: ops::Job, out: &Out, answers: &Answers, cancels: &Cancels, next_
 
 fn call(method: &str, p: &Value, out: &Out, answers: &Answers, cancels: &Cancels, next_job: &mut u64) -> Result<Value, String> {
     match method {
+        // what the commander colours, with what: the tables of `look` (the terminal program draws with the same ones)
+        "meta" => Ok(lvim_fuzzy_commander_core::look::meta()),
         "list" => {
             let dir = p["dir"].as_str().ok_or("no `dir`")?;
             let hidden = p["hidden"].as_bool().unwrap_or(false);

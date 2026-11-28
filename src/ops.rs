@@ -110,8 +110,25 @@ pub fn free_name(p: &Path) -> PathBuf {
 }
 
 /// Copy `src` to `dst` (a tree recursively; symlinks as symlinks; permissions and modification
-/// times kept). `progress(bytes)` is called as data is written; returning false cancels.
+/// times kept). `progress(bytes)` is called as data is written; returning false cancels. A file that is not a regular
+/// one (a FIFO, a socket, a device) is not read — reading it could wait for ever — and is reported as an error for that
+/// entry, while the rest of the tree is copied.
 pub fn copy_tree(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64) -> bool) -> std::io::Result<()> {
+    copy_tree_opts(src, dst, progress, false)
+}
+
+/// [`copy_tree`] for a copy whose source is going to be deleted (a move between file systems): every file is written to disk (and its
+/// directory entry too) before this returns, so the source is never removed while the only other copy is still in the page cache.
+pub fn copy_tree_synced(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64) -> bool) -> std::io::Result<()> {
+    let r = copy_tree_opts(src, dst, progress, true);
+    // the entry's own place in its directory, once (the directories inside the tree were synced as they were finished)
+    if let Some(parent) = dst.parent() {
+        sync_dir(parent);
+    }
+    r
+}
+
+fn copy_tree_opts(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64) -> bool, sync: bool) -> std::io::Result<()> {
     let m = std::fs::symlink_metadata(src)?;
     let ft = m.file_type();
     if ft.is_symlink() {
@@ -131,14 +148,33 @@ pub fn copy_tree(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64) -> bool) 
             ));
         }
         std::fs::create_dir_all(dst)?;
+        let mut skipped: Option<std::io::Error> = None;
         for e in std::fs::read_dir(src)? {
             let e = e?;
-            copy_tree(&e.path(), &dst.join(e.file_name()), progress)?;
+            match copy_tree_opts(&e.path(), &dst.join(e.file_name()), progress, sync) {
+                Ok(()) => {}
+                // a special file: said once at the end, the rest is copied
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                    skipped.get_or_insert(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
         let _ = std::fs::set_permissions(dst, m.permissions());
         set_mtime(dst, &m);
+        if sync {
+            sync_dir(dst);
+        }
+        if let Some(err) = skipped {
+            return Err(err);
+        }
+    } else if ft.is_file() {
+        copy_file(src, dst, &m, progress, sync)?;
     } else {
-        copy_file(src, dst, &m, progress)?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("{}: not a regular file (skipped)", src.display()),
+        ));
     }
     Ok(())
 }
@@ -149,40 +185,133 @@ fn set_mtime(p: &Path, m: &std::fs::Metadata) {
     }
 }
 
+/// Write a directory's entries to disk (best effort: some systems refuse to sync a directory).
+fn sync_dir(p: &Path) {
+    #[cfg(test)]
+    SYNC_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(d) = std::fs::File::open(p) {
+        let _ = d.sync_all();
+    }
+}
+
+/// How many times data was forced to disk (the tests look at it).
+#[cfg(test)]
+static SYNC_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `ioctl(FICLONE)`: the same data blocks, shared (instant on btrfs / xfs). False when the file system cannot.
+fn reflink(from: &std::fs::File, to: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // FICLONE = _IOW(0x94, 9, int)
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    // SAFETY: both descriptors are open files of ours; FICLONE reads no memory
+    unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) == 0 }
+}
+
+/// Copy the data of `from` into `to` from their current offsets: a reflink when the file system can, else `copy_file_range` in
+/// chunks (the kernel moves the data, nothing goes through this process), else a buffer. `progress` is called between chunks.
+fn copy_data(from: &mut std::fs::File, to: &mut std::fs::File, len: u64, progress: &mut dyn FnMut(u64) -> bool) -> std::io::Result<bool> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let cancelled = |ok: bool| !ok;
+    if len > 0 && reflink(from, to) {
+        return Ok(cancelled(progress(len)));
+    }
+    const CHUNK: usize = 8 << 20;
+    let mut use_kernel = true;
+    let mut copied = 0u64;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if use_kernel {
+            // SAFETY: offsets are null (the files' own), the descriptors are open files of ours
+            let n = unsafe { libc::copy_file_range(from.as_raw_fd(), std::ptr::null_mut(), to.as_raw_fd(), std::ptr::null_mut(), CHUNK, 0) };
+            if n > 0 {
+                copied += n as u64;
+                if cancelled(progress(n as u64)) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if n == 0 {
+                // nothing at all from the kernel for a file that says it has data (a /proc file reports no size): the buffer reads it
+                if copied == 0 && len > 0 {
+                    use_kernel = false;
+                    continue;
+                }
+                return Ok(false);
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                // not for this pair of files: the buffer does it from where the kernel stopped
+                Some(libc::ENOSYS | libc::EXDEV | libc::EINVAL | libc::EOPNOTSUPP | libc::EBADF | libc::EPERM | libc::ETXTBSY) => use_kernel = false,
+                _ => return Err(std::io::Error::last_os_error()),
+            }
+        }
+        if buf.is_empty() {
+            buf = vec![0u8; 1 << 20];
+        }
+        let n = from.read(&mut buf)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        to.write_all(&buf[..n])?;
+        if cancelled(progress(n as u64)) {
+            return Ok(true);
+        }
+    }
+}
+
 fn copy_file(
     src: &Path,
     dst: &Path,
     m: &std::fs::Metadata,
     progress: &mut dyn FnMut(u64) -> bool,
+    sync: bool,
 ) -> std::io::Result<()> {
-    use std::io::{Read, Write};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut from = std::fs::File::open(src)?;
     // a partial copy is written next to the target and renamed over it at the end: a cancelled or
-    // failed copy never leaves a truncated file under the real name
+    // failed copy never leaves a truncated file under the real name. It is private (0600) while it is written:
+    // the source's own mode is put on it only when it is whole.
     let tmp = dst.with_file_name(format!(
         ".{}.lvc-part",
         dst.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
     ));
-    let mut to = std::fs::File::create(&tmp)?;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = from.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let open = |p: &Path| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p);
+    let mut to = match open(&tmp) {
+        Ok(f) => f,
+        // the leftover of an earlier copy that was killed: it is ours to replace
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&tmp)?;
+            open(&tmp)?
         }
-        to.write_all(&buf[..n])?;
-        if !progress(n as u64) {
-            drop(to);
-            let _ = std::fs::remove_file(&tmp);
+        Err(e) => return Err(e),
+    };
+    // whatever goes wrong from here, the partial file goes with it
+    let result = (|| {
+        if copy_data(&mut from, &mut to, m.len(), progress)? {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
         }
-    }
-    to.flush()?;
-    let _ = to.set_permissions(m.permissions());
-    if let Ok(t) = m.modified() {
-        let _ = to.set_modified(t);
-    }
+        to.flush()?;
+        let _ = to.set_permissions(m.permissions());
+        if let Ok(t) = m.modified() {
+            let _ = to.set_modified(t);
+        }
+        if sync {
+            #[cfg(test)]
+            SYNC_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // a file system that cannot sync (some FUSE ones) is not a failed copy
+            match to.sync_all() {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) => {}
+                r => r?,
+            }
+        }
+        Ok(())
+    })();
     drop(to);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if dst.symlink_metadata().is_ok_and(|d| d.is_dir()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(std::io::Error::new(
@@ -190,7 +319,11 @@ fn copy_file(
             format!("{} is a directory", dst.display()),
         ));
     }
-    std::fs::rename(&tmp, dst)
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Remove `p` for good (a tree recursively; a symlink itself, never what it points to).
@@ -208,12 +341,12 @@ pub fn move_path(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64) -> bool) 
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            copy_tree(src, dst, progress)?;
+            copy_tree_synced(src, dst, progress)?;
             remove_tree(src)
         }
         // renaming a directory over an existing one: merge by copy (rename refuses non-empty ones)
         Err(e) if dst.is_dir() && src.is_dir() && e.raw_os_error() == Some(libc::ENOTEMPTY) => {
-            copy_tree(src, dst, progress)?;
+            copy_tree_synced(src, dst, progress)?;
             remove_tree(src)
         }
         Err(e) => Err(e),
@@ -326,12 +459,11 @@ fn run(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, mask: Option
                         Conflict::Rename => target = free_name(&target),
                         Conflict::Overwrite => {
                             // a file over a directory (or the reverse) cannot be merged: replace it
-                            if target.is_dir() != src.is_dir() {
-                                if let Err(e) = remove_tree(&target) {
+                            if target.is_dir() != src.is_dir()
+                                && let Err(e) = remove_tree(&target) {
                                     errors.push(format!("{}: {e}", target.display()));
                                     continue;
                                 }
-                            }
                         }
                     }
                 }
@@ -381,6 +513,26 @@ fn run(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, mask: Option
 
 /// Run an external program (an archiver) as a job: done when it exits; its error output is the
 /// error. `made` is what it creates (for undo).
+/// Read what a child writes to its standard error on a thread of its own, keeping the first 64 KiB (the rest is read and dropped):
+/// a child that writes more than a pipe holds would otherwise wait for ever for someone to read it.
+fn drain_stderr(e: std::process::ChildStderr) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut kept: Vec<u8> = Vec::new();
+        let mut e = e;
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = e.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if kept.len() < 64 << 10 {
+                kept.extend_from_slice(&buf[..n.min((64 << 10) - kept.len())]);
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })
+}
+
 pub fn start_command(kind: JobKind, mut cmd: std::process::Command, label: String, made: Option<PathBuf>) -> Job {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -406,6 +558,7 @@ pub fn start_command(kind: JobKind, mut cmd: std::process::Command, label: Strin
                 return;
             }
         };
+        let stderr = child.stderr.take().map(drain_stderr);
         // poll, so Esc can stop it
         let status = loop {
             if c.load(Ordering::Relaxed) {
@@ -417,11 +570,7 @@ pub fn start_command(kind: JobKind, mut cmd: std::process::Command, label: Strin
                 Err(_) => break None,
             }
         };
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            use std::io::Read;
-            let _ = e.read_to_string(&mut err);
-        }
+        let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
         let ok = status.is_some_and(|s| s.success());
         let _ = tx.send(Report::Done {
             count: ok as usize,
@@ -442,7 +591,7 @@ pub fn start_command(kind: JobKind, mut cmd: std::process::Command, label: Strin
 
 /// Run a shell line of `xfer` verbs (see the remote plugin) as a job: the progress is read from what it prints (JSON lines), an
 /// `{"error":…}` line is an error of the job; stopping it kills the whole process group.
-pub fn start_remote(kind: JobKind, line: String, label: String) -> Job {
+pub fn start_remote(kind: JobKind, line: String, env: Vec<(String, String)>, label: String) -> Job {
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
     let (tx, rx) = channel();
@@ -451,7 +600,8 @@ pub fn start_remote(kind: JobKind, line: String, label: String) -> Job {
     std::thread::spawn(move || {
         let _ = tx.send(Report::Progress { done: 0, total: 0, file: label.clone() });
         let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg(&line).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).process_group(0);
+        // the settings (and passwords) are in the environment, not in the line that `ps` shows
+        cmd.arg("-c").arg(&line).envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).process_group(0);
         let mut child = match cmd.spawn() {
             Ok(ch) => ch,
             Err(e) => {
@@ -459,23 +609,30 @@ pub fn start_remote(kind: JobKind, line: String, label: String) -> Job {
                 return;
             }
         };
+        let stderr = child.stderr.take().map(drain_stderr);
         let (ltx, lrx) = channel::<String>();
-        if let Some(out) = child.stdout.take() {
+        let reader = child.stdout.take().map(|out| {
             std::thread::spawn(move || {
                 for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                     if ltx.send(l).is_err() {
                         break;
                     }
                 }
-            });
-        }
+            })
+        });
         let mut errors: Vec<String> = Vec::new();
         let status = loop {
             if c.load(Ordering::Relaxed) {
                 // SAFETY: a signal to the process group this job started
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
             }
-            while let Ok(l) = lrx.try_recv() {
+            // the lines as they come (a wait that ends at once when one does), not on a fixed sleep
+            while let Ok(l) = lrx.recv_timeout(std::time::Duration::from_millis(40)) {
+                // (a stream of lines faster than the wait must not hide a cancel)
+                if c.load(Ordering::Relaxed) {
+                    // SAFETY: a signal to the process group this job started
+                    unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+                }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) else { continue };
                 if let Some(p) = v.get("progress") {
                     let _ = tx.send(Report::Progress { done: p[0].as_u64().unwrap_or(0), total: p[1].as_u64().unwrap_or(0), file: label.clone() });
@@ -485,12 +642,19 @@ pub fn start_remote(kind: JobKind, line: String, label: String) -> Job {
             }
             match child.try_wait() {
                 Ok(Some(st)) => break Some(st),
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+                Ok(None) => {
+                    // the output is closed but the process lives on: no busy loop
+                    if matches!(lrx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                }
                 Err(_) => break None,
             }
         };
-        // what the reader had not handed over yet
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        // what the reader had not handed over yet: it ends when the pipe closes, so wait for it
+        if let Some(r) = reader {
+            let _ = r.join();
+        }
         while let Ok(l) = lrx.try_recv() {
             if let Some(e) = serde_json::from_str::<serde_json::Value>(&l).ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string)) {
                 errors.push(e);
@@ -498,10 +662,8 @@ pub fn start_remote(kind: JobKind, line: String, label: String) -> Job {
         }
         let ok = status.is_some_and(|s| s.success()) && errors.is_empty();
         // what the commands themselves said (a failed `mv`, a crash), when the plugin gave no error of its own
-        if !ok && errors.is_empty() && let Some(mut e) = child.stderr.take() {
-            use std::io::Read;
-            let mut err = String::new();
-            let _ = e.read_to_string(&mut err);
+        if !ok && errors.is_empty() && let Some(h) = stderr {
+            let err = h.join().unwrap_or_default();
             errors.extend(err.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).take(6));
         }
         if !ok && errors.is_empty() {
@@ -516,11 +678,8 @@ pub fn start_remote(kind: JobKind, line: String, label: String) -> Job {
 mod tests {
     use super::*;
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("lvc-ops-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp(tag: &str) -> lvim_fuzzy_plugin::testutil::TempDir {
+        lvim_fuzzy_plugin::testutil::TempDir::new("lvc-ops", tag)
     }
 
     fn finish(job: Job, answer: Conflict) -> (usize, Vec<String>) {
@@ -616,11 +775,90 @@ mod tests {
 
     #[test]
     fn a_remote_job_reports_progress_and_errors() {
-        let (n, e) = finish(start_remote(JobKind::Copy, "printf '{\"progress\":[1,2]}\\n{\"ok\":true}\\n'".into(), "x".into()), Conflict::Cancel);
+        let (n, e) = finish(start_remote(JobKind::Copy, "printf '{\"progress\":[1,2]}\\n{\"ok\":true}\\n'".into(), Vec::new(), "x".into()), Conflict::Cancel);
         assert_eq!((n, e.len()), (1, 0));
-        let (n, e) = finish(start_remote(JobKind::Copy, "printf '{\"error\":\"no route\"}\\n'; exit 1".into(), "x".into()), Conflict::Cancel);
+        let (n, e) = finish(start_remote(JobKind::Copy, "printf '{\"error\":\"no route\"}\\n'; exit 1".into(), Vec::new(), "x".into()), Conflict::Cancel);
         assert_eq!(n, 0);
         assert_eq!(e, vec!["no route".to_string()]);
+    }
+
+    fn tmpdir(n: &str) -> lvim_fuzzy_plugin::testutil::TempDir {
+        let d = lvim_fuzzy_plugin::testutil::TempDir::new("lvc-core", n);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A FIFO inside a tree is reported as skipped, never read (it would hang), and the rest of the tree is copied.
+    #[test]
+    fn a_fifo_is_skipped_not_read() {
+        let d = tmpdir("fifo");
+        std::fs::create_dir_all(d.join("s")).unwrap();
+        std::fs::write(d.join("s/a"), b"x").unwrap();
+        let c = std::ffi::CString::new(d.join("s/pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s, t) = (d.join("s"), d.join("t"));
+        std::thread::spawn(move || tx.send(copy_tree(&s, &t, &mut |_| true)).unwrap());
+        let r = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the copy hung on the FIFO");
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(std::fs::read(d.join("t/a")).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The partial file is private while it is written and gone when the copy is cancelled.
+    #[test]
+    fn the_partial_file_is_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("part");
+        std::fs::write(d.join("a"), vec![1u8; 100]).unwrap();
+        std::fs::set_permissions(d.join("a"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let part = d.join(".b.lvc-part");
+        let mut mode = 0;
+        let r = copy_tree(&d.join("a"), &d.join("b"), &mut |_| {
+            mode = std::fs::metadata(&part).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+            false
+        });
+        assert!(r.is_err());
+        assert_eq!(mode, 0o600);
+        assert!(!part.exists() && !d.join("b").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A move across file systems writes the copy to disk before the source is removed (the plain copy does not).
+    #[test]
+    fn a_synced_copy_syncs() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let d = tmpdir("sync");
+        std::fs::write(d.join("a"), b"data").unwrap();
+        let before = SYNC_CALLS.load(SeqCst);
+        copy_tree(&d.join("a"), &d.join("b"), &mut |_| true).unwrap();
+        let plain = SYNC_CALLS.load(SeqCst) - before;
+        copy_tree_synced(&d.join("a"), &d.join("c"), &mut |_| true).unwrap();
+        let synced = SYNC_CALLS.load(SeqCst) - before - plain;
+        assert!(synced >= 2, "file + directory: {synced}");
+        assert_eq!(std::fs::read(d.join("c")).unwrap(), b"data");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A command that writes more to stderr than a pipe holds is not left waiting for a reader.
+    #[test]
+    fn a_noisy_stderr_does_not_stall() {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg("head -c 300000 /dev/zero | tr '\\0' x >&2; exit 1");
+        let t = std::time::Instant::now();
+        let (n, e) = finish(start_command(JobKind::Copy, c, "x".into(), None), Conflict::Cancel);
+        assert_eq!(n, 0);
+        assert!(!e.is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// What the plugin says the job needs (its settings, with the passwords) reaches it through the ENVIRONMENT, not the line `ps` shows.
+    #[test]
+    fn a_remote_job_gets_its_environment() {
+        let line = "[ \"$LVC_TEST_SECRET\" = \"$(printf 's3%s' cret)\" ] && printf '{\"ok\":true}\\n' || { printf '{\"error\":\"no env\"}\\n'; exit 1; }";
+        let (n, e) = finish(start_remote(JobKind::Copy, line.into(), vec![("LVC_TEST_SECRET".into(), "s3cret".into())], "x".into()), Conflict::Cancel);
+        assert_eq!((n, e.len()), (1, 0), "{e:?}");
+        assert!(!line.contains("s3cret"), "the secret is not in the line");
     }
 
     #[test]

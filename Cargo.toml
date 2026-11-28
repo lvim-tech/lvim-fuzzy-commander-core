@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "The core of the lvim commander: directory listing, file operations and the trash, shared by the terminal program and the Neovim plugin"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [lib]
 name = "lvim_fuzzy_commander_core"

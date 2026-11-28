@@ -58,6 +58,9 @@ pub struct PluginState {
     pub flags: Vec<String>,
 }
 
+/// Name → the pieces of its cell, each (text, colour).
+pub type Cells = std::collections::HashMap<String, Vec<(String, String)>>;
+
 pub struct Panel {
     pub place: Place,
     /// A remote directory is being read (the answer comes later).
@@ -100,7 +103,7 @@ pub struct Panel {
     /// What plugins know of each entry: column id → (the place, name → flags).
     pub plugin_flags: std::collections::HashMap<String, (PlaceKey, std::collections::HashMap<String, Vec<String>>)>,
     /// What the plugins' columns answered for this panel's folder: column id → (the folder, name → pieces of (text, colour)).
-    pub plugin_cells: std::collections::HashMap<String, (PlaceKey, std::collections::HashMap<String, Vec<(String, String)>>)>,
+    pub plugin_cells: std::collections::HashMap<String, (PlaceKey, Cells)>,
     /// The folder the plugins' columns were asked for, and whether they are to be asked again (the folder was read again).
     pub cells_dir: Option<PlaceKey>,
     pub cells_want: bool,
@@ -701,8 +704,7 @@ mod tests {
 
     #[test]
     fn walks_in_and_out_keeping_the_cursor() {
-        let d = std::env::temp_dir().join(format!("lvc-panel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = lvim_fuzzy_plugin::testutil::TempDir::new("lvc-panel", "t");
         std::fs::create_dir_all(d.join("alpha/inner")).unwrap();
         std::fs::create_dir_all(d.join("beta")).unwrap();
         std::fs::write(d.join("gamma.txt"), "x").unwrap();

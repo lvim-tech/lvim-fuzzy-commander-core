@@ -4,7 +4,8 @@
 //! - The HOME trash: `$XDG_DATA_HOME/Trash` (`~/.local/share/Trash`), with `files/` and `info/`.
 //! - On another file system (a mount), the trash of its top directory: `$top/.Trash/$uid` when the
 //!   admin made `$top/.Trash` (sticky, not a symlink), else `$top/.Trash-$uid`. A file is never COPIED
-//!   to another device to trash it: it is renamed into the trash of its own file system.
+//!   to another device to trash it: it is renamed into the trash of its own file system — unless that trash cannot be made (no
+//!   rights there): then the home trash, by copy.
 //! - Each trashed `files/NAME` has `info/NAME.trashinfo`: its original path (absolute in the home trash,
 //!   relative to the top directory in a mount's) and the deletion date.
 
@@ -305,8 +306,7 @@ mod tests {
     /// Trash two files of the same name, list them, restore one, purge the other.
     #[test]
     fn trash_list_restore_purge() {
-        let base = std::env::temp_dir().join(format!("lvc-trash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = lvim_fuzzy_plugin::testutil::TempDir::new("lvc-trash", "t");
         std::fs::create_dir_all(base.join("data/a")).unwrap();
         std::fs::create_dir_all(base.join("data/b")).unwrap();
         // a private home trash on the same file system as the files

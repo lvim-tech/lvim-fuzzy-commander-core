@@ -3,6 +3,7 @@
 //! the Neovim plugin (lvim-commander) both stand on it, so nothing here is written twice.
 
 pub mod fsx;
+pub mod look;
 pub mod ops;
 pub mod panel;
 pub mod trash;

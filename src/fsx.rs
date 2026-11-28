@@ -339,6 +339,30 @@ pub fn mount_point(path: &Path) -> PathBuf {
     top
 }
 
+
+/// How many entries each directory holds, kept until its modification time changes (listing a directory should not read every
+/// directory in it again).
+pub type DirCounts = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (i64, usize)>>;
+
+/// The number of entries in directory `d` (hidden ones too, at most 100 000), cached until its modification time changes. The time is read here
+/// to the nanosecond (a `stat`, not a read of the directory): the entry's own `mtime` is in whole seconds, and two changes in one second would
+/// keep the old count. `mtime` is the fallback when the directory cannot be stat'ed.
+pub fn dir_count(cache: &DirCounts, d: &std::path::Path, mtime: i64) -> Option<usize> {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = std::fs::metadata(d).map_or(mtime.saturating_mul(1_000_000_000), |m| m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()));
+    if let Ok(c) = cache.lock()
+        && let Some(&(m, n)) = c.get(d)
+        && m == stamp
+    {
+        return Some(n);
+    }
+    let n = std::fs::read_dir(d).ok()?.take(100_000).count();
+    if let Ok(mut c) = cache.lock() {
+        c.insert(d.to_path_buf(), (stamp, n));
+    }
+    Some(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,8 +402,7 @@ mod tests {
 
     #[test]
     fn lists_one_level_dirs_first() {
-        let d = std::env::temp_dir().join(format!("lvc-fsx-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = lvim_fuzzy_plugin::testutil::TempDir::new("lvc-fsx", "t");
         std::fs::create_dir_all(d.join("zdir/inner")).unwrap();
         std::fs::write(d.join("a.txt"), "x").unwrap();
         std::fs::write(d.join(".hidden"), "x").unwrap();
@@ -391,7 +414,19 @@ mod tests {
     }
 }
 
-/// A string for a shell: in single quotes.
-pub fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+#[cfg(test)]
+mod dir_count_tests {
+    use super::*;
+
+    /// Two changes within one second (the entry's own time is whole seconds) are both seen.
+    #[test]
+    fn a_change_in_the_same_second_is_counted() {
+        let d = lvim_fuzzy_plugin::testutil::TempDir::new("lvc-dircount", "t");
+        let cache = DirCounts::default();
+        assert_eq!(dir_count(&cache, &d, 0), Some(0));
+        std::fs::write(d.join("a"), "").unwrap();
+        assert_eq!(dir_count(&cache, &d, 0), Some(1));
+        std::fs::write(d.join("b"), "").unwrap();
+        assert_eq!(dir_count(&cache, &d, 0), Some(2));
+    }
 }
